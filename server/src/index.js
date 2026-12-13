@@ -4,7 +4,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-const { UPLOADS_DIR, readDb, writeDb, generateId } = require('./store');
+const { IS_SERVERLESS, UPLOADS_DIR, readDb, writeDb, generateId } = require('./store');
 const { calculateSlip, round2, roundInt } = require('./calculator');
 const {
   parseWorkbookBuffer,
@@ -19,13 +19,15 @@ app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 
-const logoStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '.png').toLowerCase() || '.png';
-    cb(null, `company-logo-${Date.now()}${ext}`);
-  },
-});
+const logoStorage = IS_SERVERLESS
+  ? multer.memoryStorage()
+  : multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '.png').toLowerCase() || '.png';
+      cb(null, `company-logo-${Date.now()}${ext}`);
+    },
+  });
 
 const uploadLogo = multer({
   storage: logoStorage,
@@ -62,6 +64,7 @@ app.put('/api/company', (req, res) => {
     ...db.company,
     name: payload.name !== undefined ? String(payload.name) : db.company.name,
     address: payload.address !== undefined ? String(payload.address) : db.company.address,
+    logoUrl: payload.logoUrl !== undefined ? String(payload.logoUrl) : db.company.logoUrl,
     phone: payload.phone !== undefined ? String(payload.phone) : db.company.phone,
     email: payload.email !== undefined ? String(payload.email) : db.company.email,
     gstin: payload.gstin !== undefined ? String(payload.gstin) : db.company.gstin,
@@ -97,7 +100,11 @@ app.post('/api/company/logo', uploadLogo.single('logo'), (req, res) => {
     }
   }
 
-  db.company.logoUrl = `/uploads/${req.file.filename}`;
+  if (IS_SERVERLESS && req.file.buffer) {
+    db.company.logoUrl = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+  } else {
+    db.company.logoUrl = `/uploads/${req.file.filename}`;
+  }
   db.company.updatedAt = new Date().toISOString();
   writeDb(db);
   res.json(db.company);
@@ -543,11 +550,52 @@ app.post('/api/demo/seed', (_req, res) => {
   res.json({ company: db.company, site, batch });
 });
 
+// ---------------- SERVERLESS CLIENT SYNC RESTORE ----------------
+app.post('/api/sync/restore', (req, res) => {
+  const db = readDb();
+  const { company, sites, batches } = req.body || {};
+  let changed = false;
+
+  if (company && !db.company.name && company.name) {
+    db.company = {
+      ...db.company,
+      ...company,
+      defaultRules: {
+        ...db.company.defaultRules,
+        ...(company.defaultRules || {}),
+      },
+    };
+    changed = true;
+  }
+
+  if (Array.isArray(sites) && db.sites.length === 0 && sites.length > 0) {
+    db.sites = sites;
+    changed = true;
+  }
+
+  if (Array.isArray(batches) && db.batches.length === 0 && batches.length > 0) {
+    db.batches = batches;
+    changed = true;
+  }
+
+  if (changed) writeDb(db);
+  res.json({
+    restored: changed,
+    company: db.company,
+    sites: db.sites,
+    batches: db.batches.map(({ slips, ...rest }) => rest),
+  });
+});
+
 app.use((err, _req, res, _next) => {
   console.error(err);
   res.status(500).json({ error: err.message || 'Internal server error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`WageSlip API server running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`WageSlip API server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;

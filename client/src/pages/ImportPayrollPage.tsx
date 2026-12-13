@@ -172,6 +172,7 @@ export const ImportPayrollPage: React.FC<ImportPayrollPageProps> = ({
       const res = await api.calculatePayroll({
         rows: data.rows,
         mapping: activeMapping,
+        rulesOverride: company.defaultRules,
         autoCalculateMissing: autoCalc,
       });
       setSlips(res.slips);
@@ -330,11 +331,12 @@ export const ImportPayrollPage: React.FC<ImportPayrollPageProps> = ({
     }
     setSavingBatch(true);
     try {
+      const selectedSite = sites.find((s) => s.id === siteId);
       const batch = await api.createBatch({
         monthLabel: monthLabel.trim() || 'NOVEMBER-2026',
         siteId: siteId || null,
-        siteName: customSiteName.trim(),
-        siteAddress: customSiteAddress.trim(),
+        siteName: selectedSite ? selectedSite.name : customSiteName.trim(),
+        siteAddress: selectedSite ? selectedSite.address : customSiteAddress.trim(),
         fileName: parsed?.fileName || 'Manual Import',
         slips,
       });

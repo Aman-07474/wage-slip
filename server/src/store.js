@@ -1,10 +1,19 @@
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
+const DATA_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'payledger-data')
+  : path.join(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
-const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
+const UPLOADS_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'payledger-uploads')
+  : path.join(__dirname, '..', 'uploads');
 
 function ensureDirs() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -96,6 +105,7 @@ function generateId() {
 }
 
 module.exports = {
+  IS_SERVERLESS,
   UPLOADS_DIR,
   readDb,
   writeDb,

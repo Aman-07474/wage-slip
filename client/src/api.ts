@@ -8,6 +8,27 @@ import type {
   WageSlip,
 } from './types';
 
+const LS_COMPANY = 'payledger_company_v1';
+const LS_SITES = 'payledger_sites_v1';
+const LS_BATCHES = 'payledger_batches_v1';
+
+function readLS<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLS(key: string, val: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, options);
   if (!res.ok) {
@@ -23,44 +44,78 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   // Company
-  getCompany: () => request<CompanyProfile>('/api/company'),
-  updateCompany: (data: Partial<CompanyProfile>) =>
-    request<CompanyProfile>('/api/company', {
+  getCompany: async () => {
+    const comp = await request<CompanyProfile>('/api/company');
+    if (comp?.name) writeLS(LS_COMPANY, comp);
+    return comp;
+  },
+  updateCompany: async (data: Partial<CompanyProfile>) => {
+    const updated = await request<CompanyProfile>('/api/company', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
-    }),
-  uploadLogo: (file: File) => {
+    });
+    writeLS(LS_COMPANY, updated);
+    return updated;
+  },
+  uploadLogo: async (file: File) => {
     const fd = new FormData();
     fd.append('logo', file);
-    return request<CompanyProfile>('/api/company/logo', {
+    const updated = await request<CompanyProfile>('/api/company/logo', {
       method: 'POST',
       body: fd,
     });
+    writeLS(LS_COMPANY, updated);
+    return updated;
   },
-  deleteLogo: () =>
-    request<CompanyProfile>('/api/company/logo', {
+  deleteLogo: async () => {
+    const updated = await request<CompanyProfile>('/api/company/logo', {
       method: 'DELETE',
-    }),
+    });
+    writeLS(LS_COMPANY, updated);
+    return updated;
+  },
 
   // Sites
-  getSites: () => request<DeploymentSite[]>('/api/sites'),
-  createSite: (data: Partial<DeploymentSite>) =>
-    request<DeploymentSite>('/api/sites', {
+  getSites: async () => {
+    const list = await request<DeploymentSite[]>('/api/sites');
+    if (list.length > 0) writeLS(LS_SITES, list);
+    return list;
+  },
+  createSite: async (data: Partial<DeploymentSite>) => {
+    const created = await request<DeploymentSite>('/api/sites', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
-    }),
-  updateSite: (id: string, data: Partial<DeploymentSite>) =>
-    request<DeploymentSite>(`/api/sites/${id}`, {
+    });
+    const cur = readLS<DeploymentSite[]>(LS_SITES) || [];
+    writeLS(LS_SITES, [created, ...cur.filter((s) => s.id !== created.id)]);
+    return created;
+  },
+  updateSite: async (id: string, data: Partial<DeploymentSite>) => {
+    const updated = await request<DeploymentSite>(`/api/sites/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
-    }),
-  deleteSite: (id: string) =>
-    request<{ ok: boolean }>(`/api/sites/${id}`, {
+    });
+    const cur = readLS<DeploymentSite[]>(LS_SITES) || [];
+    writeLS(
+      LS_SITES,
+      cur.map((s) => (s.id === id ? updated : s))
+    );
+    return updated;
+  },
+  deleteSite: async (id: string) => {
+    const res = await request<{ ok: boolean }>(`/api/sites/${id}`, {
       method: 'DELETE',
-    }),
+    });
+    const cur = readLS<DeploymentSite[]>(LS_SITES) || [];
+    writeLS(
+      LS_SITES,
+      cur.filter((s) => s.id !== id)
+    );
+    return res;
+  },
 
   // Excel & Payroll
   parseExcel: (file: File, options?: { sheetName?: string; headerRowIndex?: number }) => {
@@ -91,8 +146,31 @@ export const api = {
 
   // Batches
   getBatches: () => request<PayrollBatchSummary[]>('/api/batches'),
-  getBatch: (id: string) => request<PayrollBatch>(`/api/batches/${id}`),
-  createBatch: (payload: {
+  getBatch: async (id: string) => {
+    try {
+      const batch = await request<PayrollBatch>(`/api/batches/${id}`);
+      const cur = readLS<PayrollBatch[]>(LS_BATCHES) || [];
+      const next = [batch, ...cur.filter((b) => b.id !== batch.id)].slice(0, 15);
+      writeLS(LS_BATCHES, next);
+      return batch;
+    } catch (err) {
+      const cached = (readLS<PayrollBatch[]>(LS_BATCHES) || []).find((b) => b.id === id);
+      if (cached) {
+        await request('/api/sync/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            company: readLS<CompanyProfile>(LS_COMPANY),
+            sites: readLS<DeploymentSite[]>(LS_SITES),
+            batches: readLS<PayrollBatch[]>(LS_BATCHES),
+          }),
+        }).catch(() => {});
+        return cached;
+      }
+      throw err;
+    }
+  },
+  createBatch: async (payload: {
     title?: string;
     monthLabel: string;
     siteId?: string | null;
@@ -100,29 +178,88 @@ export const api = {
     siteAddress?: string;
     fileName?: string;
     slips: WageSlip[];
-  }) =>
-    request<PayrollBatch>('/api/batches', {
+  }) => {
+    const batch = await request<PayrollBatch>('/api/batches', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }),
-  updateSlip: (batchId: string, slipId: string, payload: Partial<WageSlip>) =>
-    request<PayrollBatch>(`/api/batches/${batchId}/slips/${slipId}`, {
+    });
+    const cur = readLS<PayrollBatch[]>(LS_BATCHES) || [];
+    writeLS(LS_BATCHES, [batch, ...cur.filter((b) => b.id !== batch.id)].slice(0, 15));
+    return batch;
+  },
+  updateSlip: async (batchId: string, slipId: string, payload: Partial<WageSlip>) => {
+    const batch = await request<PayrollBatch>(`/api/batches/${batchId}/slips/${slipId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }),
-  deleteBatch: (id: string) =>
-    request<{ ok: boolean }>(`/api/batches/${id}`, {
+    });
+    const cur = readLS<PayrollBatch[]>(LS_BATCHES) || [];
+    writeLS(
+      LS_BATCHES,
+      cur.map((b) => (b.id === batch.id ? batch : b))
+    );
+    return batch;
+  },
+  deleteBatch: async (id: string) => {
+    const res = await request<{ ok: boolean }>(`/api/batches/${id}`, {
       method: 'DELETE',
-    }),
+    });
+    const cur = readLS<PayrollBatch[]>(LS_BATCHES) || [];
+    writeLS(
+      LS_BATCHES,
+      cur.filter((b) => b.id !== id)
+    );
+    return res;
+  },
 
   // Demo seed
-  seedDemo: () =>
-    request<{ company: CompanyProfile; site: DeploymentSite; batch: PayrollBatch }>(
-      '/api/demo/seed',
-      { method: 'POST' }
-    ),
+  seedDemo: async () => {
+    const res = await request<{
+      company: CompanyProfile;
+      site: DeploymentSite;
+      batch: PayrollBatch;
+    }>('/api/demo/seed', { method: 'POST' });
+    writeLS(LS_COMPANY, res.company);
+    const curSites = readLS<DeploymentSite[]>(LS_SITES) || [];
+    writeLS(LS_SITES, [res.site, ...curSites.filter((s) => s.id !== res.site.id)]);
+    const curBatches = readLS<PayrollBatch[]>(LS_BATCHES) || [];
+    writeLS(LS_BATCHES, [res.batch, ...curBatches.filter((b) => b.id !== res.batch.id)]);
+    return res;
+  },
+
+  // Hydrate ephemeral serverless /tmp storage from browser localStorage when needed
+  restoreIfColdStarted: async (
+    serverCompany: CompanyProfile,
+    serverSites: DeploymentSite[],
+    serverBatches: PayrollBatchSummary[]
+  ) => {
+    const cachedCompany = readLS<CompanyProfile>(LS_COMPANY);
+    const cachedSites = readLS<DeploymentSite[]>(LS_SITES);
+    const cachedBatches = readLS<PayrollBatch[]>(LS_BATCHES);
+
+    const needsRestore =
+      (!serverCompany?.name && Boolean(cachedCompany?.name)) ||
+      (serverSites.length === 0 && Boolean(cachedSites?.length)) ||
+      (serverBatches.length === 0 && Boolean(cachedBatches?.length));
+
+    if (!needsRestore) return null;
+
+    return request<{
+      restored: boolean;
+      company: CompanyProfile;
+      sites: DeploymentSite[];
+      batches: PayrollBatchSummary[];
+    }>('/api/sync/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        company: cachedCompany,
+        sites: cachedSites,
+        batches: cachedBatches,
+      }),
+    });
+  },
 };
 
 export function formatINR(

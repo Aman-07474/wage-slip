@@ -88,11 +88,19 @@ export function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [comp, siteList, batchList] = await Promise.all([
+      let [comp, siteList, batchList] = await Promise.all([
         api.getCompany(),
         api.getSites(),
         api.getBatches(),
       ]);
+
+      const restored = await api.restoreIfColdStarted(comp, siteList, batchList);
+      if (restored?.restored) {
+        comp = restored.company;
+        siteList = restored.sites;
+        batchList = restored.batches;
+      }
+
       setCompany(comp);
       setSites(siteList);
       setBatches(batchList);
