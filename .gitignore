@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+client/dist/
+dist/
+
+# Local runtime user data & uploaded logos
+server/data/
+server/uploads/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.local
