@@ -4,7 +4,14 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-const { IS_SERVERLESS, UPLOADS_DIR, readDb, writeDb, generateId } = require('./store');
+const {
+  IS_SERVERLESS,
+  UPLOADS_DIR,
+  getStorageMode,
+  readDb,
+  writeDb,
+  generateId,
+} = require('./store');
 const { calculateSlip, round2, roundInt } = require('./calculator');
 const {
   parseWorkbookBuffer,
@@ -19,18 +26,30 @@ app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 
-const logoStorage = IS_SERVERLESS
-  ? multer.memoryStorage()
-  : multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '.png').toLowerCase() || '.png';
-      cb(null, `company-logo-${Date.now()}${ext}`);
-    },
-  });
+const useMemoryLogoStorage = () =>
+  IS_SERVERLESS || getStorageMode() === 'postgres' || getStorageMode() === 'redis';
+
+const diskLogoStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '.png').toLowerCase() || '.png';
+    cb(null, `company-logo-${Date.now()}${ext}`);
+  },
+});
+
+const memoryLogoStorage = multer.memoryStorage();
 
 const uploadLogo = multer({
-  storage: logoStorage,
+  storage: {
+    _handleFile(req, file, cb) {
+      const target = useMemoryLogoStorage() ? memoryLogoStorage : diskLogoStorage;
+      target._handleFile(req, file, cb);
+    },
+    _removeFile(req, file, cb) {
+      const target = useMemoryLogoStorage() ? memoryLogoStorage : diskLogoStorage;
+      target._removeFile(req, file, cb);
+    },
+  },
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (/^image\/(png|jpeg|jpg|webp|svg\+xml)$/i.test(file.mimetype)) {
@@ -47,17 +66,23 @@ const uploadExcel = multer({
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, timestamp: new Date().toISOString() });
+  const storage = getStorageMode();
+  res.json({
+    ok: true,
+    storage,
+    persistent: storage !== 'tmp-ephemeral',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // ---------------- COMPANY PROFILE ----------------
-app.get('/api/company', (_req, res) => {
-  const db = readDb();
+app.get('/api/company', async (_req, res) => {
+  const db = await readDb();
   res.json(db.company);
 });
 
-app.put('/api/company', (req, res) => {
-  const db = readDb();
+app.put('/api/company', async (req, res) => {
+  const db = await readDb();
   const payload = req.body || {};
 
   db.company = {
@@ -80,66 +105,66 @@ app.put('/api/company', (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  writeDb(db);
+  await writeDb(db);
   res.json(db.company);
 });
 
-app.post('/api/company/logo', uploadLogo.single('logo'), (req, res) => {
+app.post('/api/company/logo', uploadLogo.single('logo'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'No logo file uploaded.' });
   }
-  const db = readDb();
+  const db = await readDb();
 
-  // Delete old logo file if present
+  // Delete old local file if present
   if (db.company.logoUrl && db.company.logoUrl.startsWith('/uploads/')) {
     const oldPath = path.join(UPLOADS_DIR, path.basename(db.company.logoUrl));
     if (fs.existsSync(oldPath)) {
       try {
         fs.unlinkSync(oldPath);
-      } catch (_) { }
+      } catch (_) {}
     }
   }
 
-  if (IS_SERVERLESS && req.file.buffer) {
+  if (req.file.buffer) {
     db.company.logoUrl = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
   } else {
     db.company.logoUrl = `/uploads/${req.file.filename}`;
   }
   db.company.updatedAt = new Date().toISOString();
-  writeDb(db);
+  await writeDb(db);
   res.json(db.company);
 });
 
-app.delete('/api/company/logo', (_req, res) => {
-  const db = readDb();
+app.delete('/api/company/logo', async (_req, res) => {
+  const db = await readDb();
   if (db.company.logoUrl && db.company.logoUrl.startsWith('/uploads/')) {
     const oldPath = path.join(UPLOADS_DIR, path.basename(db.company.logoUrl));
     if (fs.existsSync(oldPath)) {
       try {
         fs.unlinkSync(oldPath);
-      } catch (_) { }
+      } catch (_) {}
     }
   }
   db.company.logoUrl = '';
   db.company.updatedAt = new Date().toISOString();
-  writeDb(db);
+  await writeDb(db);
   res.json(db.company);
 });
 
 // ---------------- DEPLOYMENT SITES ----------------
-app.get('/api/sites', (_req, res) => {
-  const db = readDb();
+app.get('/api/sites', async (_req, res) => {
+  const db = await readDb();
   res.json(db.sites);
 });
 
-app.post('/api/sites', (req, res) => {
+app.post('/api/sites', async (req, res) => {
   const { name, address, clientName, areaTags, contactPerson, contactPhone, active } =
     req.body || {};
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: 'Site Name is required.' });
   }
 
-  const db = readDb();
+  const db = await readDb();
   const site = {
     id: generateId(),
     name: String(name).trim(),
@@ -148,9 +173,9 @@ app.post('/api/sites', (req, res) => {
     areaTags: Array.isArray(areaTags)
       ? areaTags
       : String(areaTags || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
     contactPerson: String(contactPerson || '').trim(),
     contactPhone: String(contactPhone || '').trim(),
     active: active !== false,
@@ -158,12 +183,12 @@ app.post('/api/sites', (req, res) => {
   };
 
   db.sites.unshift(site);
-  writeDb(db);
+  await writeDb(db);
   res.status(201).json(site);
 });
 
-app.put('/api/sites/:id', (req, res) => {
-  const db = readDb();
+app.put('/api/sites/:id', async (req, res) => {
+  const db = await readDb();
   const idx = db.sites.findIndex((s) => s.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Site not found.' });
 
@@ -180,9 +205,9 @@ app.put('/api/sites/:id', (req, res) => {
         ? Array.isArray(payload.areaTags)
           ? payload.areaTags
           : String(payload.areaTags)
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
         : existing.areaTags,
     contactPerson:
       payload.contactPerson !== undefined
@@ -196,18 +221,18 @@ app.put('/api/sites/:id', (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  writeDb(db);
+  await writeDb(db);
   res.json(db.sites[idx]);
 });
 
-app.delete('/api/sites/:id', (req, res) => {
-  const db = readDb();
+app.delete('/api/sites/:id', async (req, res) => {
+  const db = await readDb();
   const prevLen = db.sites.length;
   db.sites = db.sites.filter((s) => s.id !== req.params.id);
   if (db.sites.length === prevLen) {
     return res.status(404).json({ error: 'Site not found.' });
   }
-  writeDb(db);
+  await writeDb(db);
   res.json({ ok: true });
 });
 
@@ -247,8 +272,8 @@ app.get('/api/excel/template/:type', (req, res) => {
 });
 
 // ---------------- PAYROLL CALCULATION & BATCHES ----------------
-app.post('/api/payroll/calculate', (req, res) => {
-  const db = readDb();
+app.post('/api/payroll/calculate', async (req, res) => {
+  const db = await readDb();
   const { rows, mapping, rulesOverride, autoCalculateMissing = true, isPreMapped = false } =
     req.body || {};
 
@@ -277,9 +302,7 @@ app.post('/api/payroll/calculate', (req, res) => {
 function summarizeBatch(slips, roundToInt = true) {
   const r = roundToInt ? roundInt : round2;
   const totalGross = r(slips.reduce((sum, s) => sum + (s.earnings?.total || 0), 0));
-  const totalDeductions = r(
-    slips.reduce((sum, s) => sum + (s.deductions?.total || 0), 0)
-  );
+  const totalDeductions = r(slips.reduce((sum, s) => sum + (s.deductions?.total || 0), 0));
   const totalNet = r(slips.reduce((sum, s) => sum + (s.netPayable || 0), 0));
   return {
     slipsCount: slips.length,
@@ -289,21 +312,21 @@ function summarizeBatch(slips, roundToInt = true) {
   };
 }
 
-app.get('/api/batches', (_req, res) => {
-  const db = readDb();
+app.get('/api/batches', async (_req, res) => {
+  const db = await readDb();
   const summaries = db.batches.map(({ slips, ...rest }) => rest);
   res.json(summaries);
 });
 
-app.get('/api/batches/:id', (req, res) => {
-  const db = readDb();
+app.get('/api/batches/:id', async (req, res) => {
+  const db = await readDb();
   const batch = db.batches.find((b) => b.id === req.params.id);
   if (!batch) return res.status(404).json({ error: 'Payroll batch not found.' });
   res.json(batch);
 });
 
-app.post('/api/batches', (req, res) => {
-  const db = readDb();
+app.post('/api/batches', async (req, res) => {
+  const db = await readDb();
   const { title, monthLabel, siteId, siteName, siteAddress, fileName, slips } = req.body || {};
 
   if (!Array.isArray(slips) || slips.length === 0) {
@@ -346,12 +369,12 @@ app.post('/api/batches', (req, res) => {
   };
 
   db.batches.unshift(batch);
-  writeDb(db);
+  await writeDb(db);
   res.status(201).json(batch);
 });
 
-app.put('/api/batches/:batchId/slips/:slipId', (req, res) => {
-  const db = readDb();
+app.put('/api/batches/:batchId/slips/:slipId', async (req, res) => {
+  const db = await readDb();
   const batchIdx = db.batches.findIndex((b) => b.id === req.params.batchId);
   if (batchIdx === -1) return res.status(404).json({ error: 'Batch not found.' });
 
@@ -374,12 +397,12 @@ app.put('/api/batches/:batchId/slips/:slipId', (req, res) => {
   }
   earnings.total = rAmt(
     Number(earnings.basicPayable || 0) +
-    Number(earnings.hraPayable || 0) +
-    Number(earnings.bonusPayable || 0) +
-    Number(earnings.performanceIncentive || 0) +
-    Number(earnings.attAllowance || 0) +
-    Number(earnings.otherAllowance || 0) +
-    Number(earnings.leavePayable || 0)
+      Number(earnings.hraPayable || 0) +
+      Number(earnings.bonusPayable || 0) +
+      Number(earnings.performanceIncentive || 0) +
+      Number(earnings.attAllowance || 0) +
+      Number(earnings.otherAllowance || 0) +
+      Number(earnings.leavePayable || 0)
   );
 
   const deductions = {
@@ -391,13 +414,13 @@ app.put('/api/batches/:batchId/slips/:slipId', (req, res) => {
   }
   deductions.total = rAmt(
     Number(deductions.pf || 0) +
-    Number(deductions.pt || 0) +
-    Number(deductions.roomRent || 0) +
-    Number(deductions.advance || 0) +
-    Number(deductions.esic || 0) +
-    Number(deductions.canteen || 0) +
-    Number(deductions.shoes || 0) +
-    Number(deductions.otherDeduction || 0)
+      Number(deductions.pt || 0) +
+      Number(deductions.roomRent || 0) +
+      Number(deductions.advance || 0) +
+      Number(deductions.esic || 0) +
+      Number(deductions.canteen || 0) +
+      Number(deductions.shoes || 0) +
+      Number(deductions.otherDeduction || 0)
   );
 
   const presentDays =
@@ -425,24 +448,24 @@ app.put('/api/batches/:batchId/slips/:slipId', (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  writeDb(db);
+  await writeDb(db);
   res.json(db.batches[batchIdx]);
 });
 
-app.delete('/api/batches/:id', (req, res) => {
-  const db = readDb();
+app.delete('/api/batches/:id', async (req, res) => {
+  const db = await readDb();
   const prev = db.batches.length;
   db.batches = db.batches.filter((b) => b.id !== req.params.id);
   if (db.batches.length === prev) {
     return res.status(404).json({ error: 'Batch not found.' });
   }
-  writeDb(db);
+  await writeDb(db);
   res.json({ ok: true });
 });
 
 // ---------------- SAMPLE DEMO SEED ----------------
-app.post('/api/demo/seed', (_req, res) => {
-  const db = readDb();
+app.post('/api/demo/seed', async (_req, res) => {
+  const db = await readDb();
   if (!db.company.name) {
     db.company.name = 'DYNAMIC SOLUTION';
     db.company.address = 'B-24 KINGFISHER RESIDENCY, BHIWADI ALWAR, RAJASTHAN 301019';
@@ -525,7 +548,8 @@ app.post('/api/demo/seed', (_req, res) => {
     id: generateId(),
   }));
 
-  const summary = summarizeBatch(slips);
+  const roundToInt = db.company.defaultRules?.roundAmountsToInteger !== false;
+  const summary = summarizeBatch(slips, roundToInt);
   const batch = {
     id: generateId(),
     title: `${site.name} — OCTOBER-2026`,
@@ -546,13 +570,13 @@ app.post('/api/demo/seed', (_req, res) => {
   };
 
   db.batches.unshift(batch);
-  writeDb(db);
+  await writeDb(db);
   res.json({ company: db.company, site, batch });
 });
 
 // ---------------- SERVERLESS CLIENT SYNC RESTORE ----------------
-app.post('/api/sync/restore', (req, res) => {
-  const db = readDb();
+app.post('/api/sync/restore', async (req, res) => {
+  const db = await readDb();
   const { company, sites, batches } = req.body || {};
   let changed = false;
 
@@ -578,7 +602,7 @@ app.post('/api/sync/restore', (req, res) => {
     changed = true;
   }
 
-  if (changed) writeDb(db);
+  if (changed) await writeDb(db);
   res.json({
     restored: changed,
     company: db.company,
